@@ -2,7 +2,6 @@
 
 from AppKit import NSApp
 from xpra.os_util import gi_import
-from xpra.util.env import envbool
 from xpra.log import Logger
 
 GLib = gi_import("GLib")
@@ -32,8 +31,6 @@ def _check_focus() -> bool:
 def set_window_attention(window, pending: bool) -> None:
     global _timer
     if pending:
-        if envbool("CATLINK_HIDE_DOCK", False):
-            return
         # Set the badge before registering the window so a failed native call
         # can be retried without retaining a partially applied state.
         NSApp.dockTile().setBadgeLabel_("…")
