@@ -81,7 +81,9 @@ SKIP_DUPLICATE_BUTTON_EVENTS: bool = envbool("XPRA_SKIP_DUPLICATE_BUTTON_EVENTS"
 
 DYNAMIC_TRAY_ICON: bool = envbool("XPRA_DYNAMIC_TRAY_ICON", not OSX and not is_Ubuntu())
 CATLINK_DYNAMIC_DOCK: bool = OSX and envbool("CATLINK_DYNAMIC_DOCK", True)
-CATLINK_FORCE_HIDE_DOCK: bool = OSX and envbool("CATLINK_HIDE_DOCK", False)
+CATLINK_DOCK_REOPEN_VIA_TRAY: bool = (
+    OSX and envbool("CATLINK_DOCK_REOPEN_VIA_TRAY") and bool(os.environ.get("CATLINK_DOCK_CONTROL_SOCKET"))
+)
 CATLINK_DOCK_ICON_REAPPLY_DELAY: int = envint("CATLINK_DOCK_ICON_REAPPLY_DELAY", 100)
 ICON_OVERLAY: int = envint("XPRA_ICON_OVERLAY", 50)
 ICON_SHRINKAGE: int = envint("XPRA_ICON_SHRINKAGE", 75)
@@ -278,6 +280,7 @@ class WindowClient(StubClientMixin):
         self.catlink_disconnect_on_last_normal_window = False
         self.modal_windows: bool = True
         self.catlink_dock_policy = None
+        self.catlink_dock_reopen_cleanup = None
 
         self._pid_to_signalwatcher = {}
         self._signalwatcher_to_wids = {}
@@ -426,7 +429,9 @@ class WindowClient(StubClientMixin):
         return any(self.catlink_is_dock_window(window) for window in self._id_to_window.values())
 
     def catlink_reapply_dock_icon_later(self, reason: str) -> None:
-        if not CATLINK_DYNAMIC_DOCK or CATLINK_FORCE_HIDE_DOCK or not self.catlink_has_dock_window():
+        if not (CATLINK_DYNAMIC_DOCK or CATLINK_DOCK_REOPEN_VIA_TRAY):
+            return
+        if not self.catlink_has_dock_window():
             return
 
         def reapply_dock_icon() -> bool:
@@ -443,9 +448,9 @@ class WindowClient(StubClientMixin):
         GLib.timeout_add(CATLINK_DOCK_ICON_REAPPLY_DELAY, reapply_dock_icon)
 
     def catlink_update_dock_visibility(self, reason: str, force: bool = False) -> None:
-        if not CATLINK_DYNAMIC_DOCK or CATLINK_FORCE_HIDE_DOCK:
+        if not (CATLINK_DYNAMIC_DOCK or CATLINK_DOCK_REOPEN_VIA_TRAY):
             return
-        policy = 0 if self.catlink_has_dock_window() else 1
+        policy = 0 if CATLINK_DOCK_REOPEN_VIA_TRAY or self.catlink_has_dock_window() else 1
         if log.is_debug_enabled():
             log(
                 "catlink dock visibility: reason=%s, force=%s, current=%s, target=%s, windows=%s",
@@ -459,11 +464,16 @@ class WindowClient(StubClientMixin):
             return
         try:
             from AppKit import NSApp
-            NSApp.setActivationPolicy_(policy)
+            applied = NSApp.setActivationPolicy_(policy)
+            if CATLINK_DOCK_REOPEN_VIA_TRAY and not applied:
+                log.warn("catlink Dock: macOS rejected activation policy %s", policy)
+                return
             if policy == 0:
                 from xpra.platform.darwin.gui import set_catlink_dock_icon
                 set_catlink_dock_icon()
             self.catlink_dock_policy = policy
+            if CATLINK_DOCK_REOPEN_VIA_TRAY and force:
+                log.info("catlink Dock: Regular policy applied (%s)", reason)
             log("catlink dock visibility: applied policy=%s", ["regular", "accessory"][policy])
         except Exception:
             log("catlink dock visibility: failed to apply policy", exc_info=True)
@@ -475,6 +485,12 @@ class WindowClient(StubClientMixin):
             self.border = parse_border(self.border_str, display_name)
 
     def run(self) -> ExitValue:
+        if CATLINK_DOCK_REOPEN_VIA_TRAY:
+            with log.trap_error("Error setting up catlink Dock reopen listener"):
+                from xpra.platform.darwin.events import register_dock_reopen
+                self.catlink_dock_reopen_cleanup = register_dock_reopen(
+                    self.catlink_has_normal_window, self.deiconify_windows,
+                )
         # we decode pixel data in this thread
         self._draw_thread = start_thread(self._draw_thread_loop, "draw")
         if FAKE_SUSPEND_RESUME:
@@ -484,6 +500,9 @@ class WindowClient(StubClientMixin):
 
     def cleanup(self) -> None:
         log("WindowClient.cleanup()")
+        if self.catlink_dock_reopen_cleanup:
+            self.catlink_dock_reopen_cleanup()
+            self.catlink_dock_reopen_cleanup = None
         # tell the draw thread to exit:
         dq = self._draw_queue
         if dq:
@@ -1473,6 +1492,9 @@ class WindowClient(StubClientMixin):
         if window_types and "NORMAL" not in window_types:
             return False
         return True
+
+    def catlink_has_normal_window(self) -> bool:
+        return any(self._is_normal_top_level_window(window) for window in self._id_to_window.values())
 
     def _is_last_normal_window(self, wid: int) -> bool:
         window = self._id_to_window.get(wid)

@@ -5,6 +5,7 @@
 # later version. See the file COPYING for details.
 
 import os
+import socket
 import struct
 
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from AppKit import (
 )
 
 from xpra.util.env import envbool
+from xpra.util.thread import start_thread
 from xpra.log import Logger
 
 log = Logger("osx", "events")
@@ -116,10 +118,10 @@ class AppDelegate(NSObject):
             None,
         )
 
-    @objc.typedSelector(b'B@:#B')
+    @objc.typedSelector(objc._C_NSBOOL + b"@:@" + objc._C_NSBOOL)
     def applicationShouldHandleReopen_hasVisibleWindows_(self, ns_app, flag) -> bool:
         log("applicationShouldHandleReopen_hasVisibleWindows%s", (ns_app, flag))
-        self.call_handlers("deiconify")
+        self.call_handlers("dock-reopen" if self.callbacks.get("dock-reopen") else "deiconify")
         return True
 
     @objc.typedSelector(b'v@:I')
@@ -212,3 +214,36 @@ def add_handler(event: str, handler: Callable) -> None:
 
 def remove_handler(event: str, handler: Callable) -> None:
     get_app_delegate().remove_handler(event, handler)
+
+
+def register_dock_reopen(
+    has_normal_window: Callable[[], bool],
+    deiconify: Callable[[], None],
+) -> Callable[[], None]:
+    path = os.environ["CATLINK_DOCK_CONTROL_SOCKET"]
+    app_delegate = get_app_delegate()
+
+    def send(message: bytes) -> None:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+                control.settimeout(1)
+                control.connect(path)
+                control.sendall(message)
+        except OSError as e:
+            log.warn("catlink Dock: control socket request failed: %s", e)
+
+    def reopen() -> None:
+        has_window = has_normal_window()
+        log.info("catlink Dock: reopen received, has normal window=%s", has_window)
+        if has_window:
+            deiconify()
+        else:
+            start_thread(send, "dock-show-app", daemon=True, args=(b"show-app\n",))
+
+    app_delegate.add_handler("dock-reopen", reopen)
+    start_thread(send, "dock-ready", daemon=True, args=(b"ready\n",))
+
+    def cleanup() -> None:
+        app_delegate.remove_handler("dock-reopen", reopen)
+
+    return cleanup
