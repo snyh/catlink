@@ -59,6 +59,8 @@ class DisplayClient(StubClientMixin):
         self.desktop_scaling = False
         self.screen_size_change_timer = 0
         self.monitor_change_reinit_timer = 0
+        self._display_protocol = None
+        self._display_closed = False
         self.opengl_enabled: bool = False
         self.opengl_props: dict[str, Any] = {}
         self.client_supports_opengl: bool = False
@@ -86,7 +88,20 @@ class DisplayClient(StubClientMixin):
         scalinglog("can_scale(%s)=%s", opts.desktop_scaling, self.can_scale)
         if self.can_scale:
             self.parse_scaling(opts.desktop_scaling)
+        if not OSX:
+            self.after_handshake(self._enable_screen_updates)
+
+    def startup_complete(self) -> None:
         if OSX:
+            # AppKit hotplug handling is for an active window session.
+            self._enable_screen_updates()
+
+    def _enable_screen_updates(self) -> None:
+        protocol = self._protocol
+        if self._display_closed or protocol is None or protocol.is_closed():
+            return
+        self._display_protocol = protocol
+        if OSX and not self._darwin_screen_change_registered:
             from xpra.platform.darwin.events import get_app_delegate
             get_app_delegate().add_handler("screen-change", self.screen_size_changed)
             self._darwin_screen_change_registered = True
@@ -98,6 +113,8 @@ class DisplayClient(StubClientMixin):
         scalinglog("scaling(%s)=%s", self.initial_scaling, (self.xscale, self.yscale))
 
     def cleanup(self) -> None:
+        self._display_closed = True
+        self._display_protocol = None
         if self.monitor_change_reinit_timer:
             GLib.source_remove(self.monitor_change_reinit_timer)
             self.monitor_change_reinit_timer = 0
@@ -505,6 +522,10 @@ class DisplayClient(StubClientMixin):
             ws_changed()
 
     def screen_size_changed(self, *args) -> None:
+        protocol = self._protocol
+        if not self._display_connection_ready(protocol):
+            log("screen size change: ignoring notification before display updates are enabled")
+            return
         log("screen_size_changed(%s) timer=%s", args, self.screen_size_change_timer)
         if self.screen_size_change_timer:
             return
@@ -517,10 +538,18 @@ class DisplayClient(StubClientMixin):
         # (better chance that the suspend-resume cycle will have completed)
         if self._suspended_at > 0 and self._suspended_at - monotonic() < 5 * 1000:
             delay = 5 * 1000
-        self.screen_size_change_timer = GLib.timeout_add(delay, self.do_process_screen_size_change)
+        self.screen_size_change_timer = GLib.timeout_add(delay, self.do_process_screen_size_change, protocol)
 
-    def do_process_screen_size_change(self) -> None:
-        self.screen_size_change_timer = 0
+    def _display_connection_ready(self, protocol) -> bool:
+        return (not self._display_closed and protocol is not None and
+                protocol is self._protocol and protocol is self._display_protocol and not protocol.is_closed())
+
+    def do_process_screen_size_change(self, protocol) -> None:
+        if protocol is self._display_protocol:
+            self.screen_size_change_timer = 0
+        if not self._display_connection_ready(protocol):
+            log("screen size change: ignoring callback for an inactive connection")
+            return
         topology_changed = self.update_screen_size()
         log.info("screen size change decision: topology_changed=%s, monitor_change_reinit=%s",
                   topology_changed, MONITOR_CHANGE_REINIT)
@@ -536,19 +565,27 @@ class DisplayClient(StubClientMixin):
                 # immediately can leave popup windows (search, @-mention,
                 # context menus) at stale positions until they are moved.
                 # Give the topology and window coordinates time to settle.
+                # Windows can also arrive during this delay.
                 if self.monitor_change_reinit_timer:
                     GLib.source_remove(self.monitor_change_reinit_timer)
                 log.info("screen size change: will reinit the windows in %sms", MONITOR_CHANGE_REINIT_DELAY)
                 self.monitor_change_reinit_timer = GLib.timeout_add(
                     MONITOR_CHANGE_REINIT_DELAY,
                     self._reinit_after_monitor_change,
+                    protocol,
                 )
-            else:
+            elif self._id_to_window:
                 self.reinit_windows()
                 self.reinit_window_icons()
 
-    def _reinit_after_monitor_change(self) -> bool:
-        self.monitor_change_reinit_timer = 0
+    def _reinit_after_monitor_change(self, protocol) -> bool:
+        if protocol is self._display_protocol:
+            self.monitor_change_reinit_timer = 0
+        if not self._display_connection_ready(protocol):
+            log("screen size change: ignoring window reinit for an inactive connection")
+            return False
+        if not self._id_to_window:
+            return False
         log.info("screen size change: reinitializing windows after topology settled")
         self.reinit_windows()
         self.reinit_window_icons()
@@ -606,16 +643,14 @@ class DisplayClient(StubClientMixin):
         return root_size, tuple(monitor_geometry), tuple(monitor_info)
 
     def update_screen_size(self) -> bool:
-        self.screen_size_change_timer = 0
         screen_settings = self.get_screen_settings()
         log("update_screen_size()     new settings=%s", screen_settings)
         log("update_screen_size() current settings=%s", self._last_screen_settings)
         if self._last_screen_settings == screen_settings:
             log("screen size unchanged")
             return False
-        topology_changed = (
-            not self._last_screen_settings
-            or self._screen_topology_signature(self._last_screen_settings)
+        topology_changed = bool(self._last_screen_settings) and (
+            self._screen_topology_signature(self._last_screen_settings)
             != self._screen_topology_signature(screen_settings)
         )
         root_w, root_h, sss = screen_settings[:3]
