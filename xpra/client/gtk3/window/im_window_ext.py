@@ -11,7 +11,7 @@ from typing import Callable, Optional, Tuple
 import requests
 import os
 import sys
-from threading import Thread
+from threading import Lock, Thread
 
 typedict = Dict[str, Any]
 log = Logger("client", "window", "im")
@@ -37,10 +37,12 @@ IM_PREEDIT_TIMEOUT = parse_timeout_env("IM_PREEDIT_TIMEOUT", (5, 5))
 IM_COMMIT_TIMEOUT = parse_timeout_env("IM_COMMIT_TIMEOUT", (10, 10))
 
 WIN32: bool = sys.platform.startswith("win")
+CursorRect = tuple[int, int, int, int]
 
 im_windows = set()
 current_im_window = None
 spot_location_seq = 0
+spot_location_lock = Lock()
 pending_spot_location = None
 latest_spot_location = None
 spot_subscription_started = False
@@ -112,8 +114,9 @@ class IMEnhancedWindow(GtkStubWindow):
         if log.is_debug_enabled():
             log(f"[IM-SPOT] cache transient window: wid={getattr(self, 'wid', None)} transient_for={self._metadata.get('transient-for')} transient_window={self._im_transient_window}")
 
-    def _apply_spot_location(self, spot_id: int, x: int, y: int) -> bool:
+    def _apply_spot_location(self, spot_id: int, rect: CursorRect) -> bool:
         try:
+            x, y, cursor_width, cursor_height = rect
             has_focus = bool(self.is_active())
             window = self.get_window()
             has_window = bool(window)
@@ -124,26 +127,29 @@ class IMEnhancedWindow(GtkStubWindow):
                     log(f"[IM-SPOT #{spot_id}] apply skip: focus={has_focus} window={has_window}")
                 return False
 
-            cursor_height = 20
             origin_x, origin_y = window.get_origin()[-2:]
             geometry = window.get_geometry()
             width = max(1, int(geometry.width))
             height = max(1, int(geometry.height))
             if x == 0 and y == 0:
                 # workaround: 如果收到服务端 (0,0) 坐标，判断其是否在当前窗口内，是则重新应用，否则转换到窗口左上角应用（缓解显示到另一显示器左上角的情况）
+                cursor_width, cursor_height = 0, 0
                 fallback_x = origin_x / self._xscale
                 fallback_y = origin_y / self._yscale
                 latest_in_window = False
-                if latest_spot_location is not None:
-                    latest_spot_id, latest_x, latest_y = latest_spot_location
-                    latest_global_x = round(latest_x * self._xscale)
-                    latest_global_y = round(latest_y * self._yscale)
+                latest = latest_spot_location
+                if latest is not None:
+                    latest_spot_id, latest_rect = latest
+                    latest_x, latest_y, latest_width, latest_height = latest_rect
+                    latest_global_x = self.sx(latest_x)
+                    latest_global_y = self.sy(latest_y)
                     latest_in_window = (
                             origin_x <= latest_global_x < origin_x + width
                             and origin_y <= latest_global_y < origin_y + height
                     )
                     if latest_in_window:
                         spot_id, x, y = latest_spot_id, latest_x, latest_y
+                        cursor_width, cursor_height = latest_width, latest_height
                     else:
                         x, y = fallback_x, fallback_y
                     if log.is_debug_enabled():
@@ -153,8 +159,10 @@ class IMEnhancedWindow(GtkStubWindow):
                     if log.is_debug_enabled():
                         log(f"[IM-SPOT #{spot_id}] zero spot replace: no latest spot fallback=({fallback_x},{fallback_y}) window_origin=({origin_x},{origin_y}) window_size=({width},{height})")
 
-            scaled_global_x = round(x * self._xscale)
-            scaled_global_y = round(y * self._yscale)
+            scaled_global_x = self.sx(x)
+            scaled_global_y = self.sy(y)
+            cursor_width = max(1, self.sx(cursor_width))
+            cursor_height = max(1, self.sy(cursor_height)) if cursor_height > 0 else 20
             origin_source = "self"
             _x = scaled_global_x - origin_x
             _y = scaled_global_y - origin_y
@@ -165,16 +173,16 @@ class IMEnhancedWindow(GtkStubWindow):
                 parent_origin = None
                 if transient_gdk_window:
                     parent_origin = transient_gdk_window.get_origin()[-2:]
-                nearest_global_x = min(max(scaled_global_x, origin_x), origin_x + width - 1)
-                nearest_global_y = min(max(scaled_global_y, origin_y), origin_y + max(0, height - cursor_height))
-                _x = nearest_global_x - origin_x
-                _y = nearest_global_y - origin_y
+                cursor_width = min(cursor_width, width)
+                cursor_height = min(cursor_height, height)
+                _x = min(max(_x, 0), width - cursor_width)
+                _y = min(max(_y, 0), height - cursor_height)
                 origin_source = "self-fit"
                 if log.is_debug_enabled():
                     relative_to_parent = None
                     if parent_origin is not None:
                         relative_to_parent = (origin_x - parent_origin[0], origin_y - parent_origin[1])
-                    log(f"[IM-SPOT #{spot_id}] transient utility fit: wid={getattr(self, 'wid', None)} transient_for={self._metadata.get('transient-for')} transient_window={transient_window} transient_gdk_window={transient_gdk_window} raw=({x},{y}) scaled_global=({scaled_global_x},{scaled_global_y}) parent_origin={parent_origin} transient_origin=({origin_x},{origin_y}) transient_size=({width},{height}) transient_in_parent={relative_to_parent} nearest_global=({nearest_global_x},{nearest_global_y}) local=({_x},{_y}) origin_source={origin_source}")
+                    log(f"[IM-SPOT #{spot_id}] transient utility fit: wid={getattr(self, 'wid', None)} transient_for={self._metadata.get('transient-for')} transient_window={transient_window} transient_gdk_window={transient_gdk_window} raw=({x},{y}) scaled_global=({scaled_global_x},{scaled_global_y}) parent_origin={parent_origin} transient_origin=({origin_x},{origin_y}) transient_size=({width},{height}) transient_in_parent={relative_to_parent} local=({_x},{_y},{cursor_width},{cursor_height}) origin_source={origin_source}")
             if log.is_debug_enabled():
                 try:
                     position = self.get_position()
@@ -195,14 +203,13 @@ class IMEnhancedWindow(GtkStubWindow):
                     _y -= origin_y
                 if log.is_debug_enabled():
                     log(f"[IM-SPOT #{spot_id}] win32 monitor adjust")
-            # 构造默认光标矩形（输入法只需要存在，不需要精准位置）
             cursor_rect = Gdk.Rectangle()
             cursor_rect.x = _x
             cursor_rect.y = _y
-            cursor_rect.width = 1
+            cursor_rect.width = cursor_width
             cursor_rect.height = cursor_height
             if log.is_debug_enabled():
-                log(f"[IM-SPOT #{spot_id}] apply before set_cursor_location: raw=({x},{y}) wid={getattr(self, 'wid', None)} scale=({self._xscale},{self._yscale}) origin=({origin_x},{origin_y}) local=({_x},{_y}) client_window={window}")
+                log(f"[IM-SPOT #{spot_id}] apply before set_cursor_location: raw={rect} wid={getattr(self, 'wid', None)} scale=({self._xscale},{self._yscale}) origin=({origin_x},{origin_y}) local=({_x},{_y},{cursor_width},{cursor_height}) client_window={window}")
             try:
                 self.im_context.set_cursor_location(cursor_rect)
             except Exception as e:
@@ -234,30 +241,33 @@ class IMEnhancedWindow(GtkStubWindow):
                     log(f"[IM-SPOT] apply skip: current window unrealized wid={getattr(window, 'wid', None)}")
                 return False
 
-            spot_location = pending_spot_location
-            pending_spot_location = None
+            with spot_location_lock:
+                spot_location = pending_spot_location
+                pending_spot_location = None
             if spot_location is None:
                 if log.is_debug_enabled():
                     log("[IM-SPOT] apply skip: no pending spot")
                 return False
-            spot_id, x, y = spot_location
+            spot_id, rect = spot_location
             if log.is_debug_enabled():
                 log(f"[IM-SPOT] current window: wid={getattr(window, 'wid', None)}")
-            return window._apply_spot_location(spot_id, x, y)
+            return window._apply_spot_location(spot_id, rect)
 
-        def _update_spot_location(x: Optional[int], y: Optional[int], error: Optional[Exception]) -> None:
+        def _update_spot_location(rect: Optional[CursorRect], error: Optional[Exception]) -> None:
             global spot_location_seq, pending_spot_location, latest_spot_location
 
             if error:
                 log.error("错误：%s", error)
-            else:
-                spot_location_seq += 1
-                spot_id = spot_location_seq
-                pending_spot_location = (spot_id, x, y)
-                if x != 0 or y != 0:
-                    latest_spot_location = pending_spot_location
+            elif rect is not None:
+                x, y, _, _ = rect
+                with spot_location_lock:
+                    spot_location_seq += 1
+                    spot_id = spot_location_seq
+                    pending_spot_location = (spot_id, rect)
+                    if x != 0 or y != 0:
+                        latest_spot_location = pending_spot_location
                 if log.is_debug_enabled():
-                    log(f"[IM-SPOT #{spot_id}] receive: raw=({x},{y})")
+                    log(f"[IM-SPOT #{spot_id}] receive: raw={rect}")
                 source_id = GLib.idle_add(_apply_spot_location, priority=GLib.PRIORITY_HIGH_IDLE-101)
                 if log.is_debug_enabled():
                     log(f"[IM-SPOT #{spot_id}] scheduled idle: source={source_id}")
@@ -289,11 +299,12 @@ class IMEnhancedWindow(GtkStubWindow):
             elif log.is_debug_enabled():
                 log(f"[IM-SPOT] focus-in set_client_window skip: no client window wid={getattr(self, 'wid', None)}")
             self.im_context.focus_in()
-            if latest_spot_location is not None:
-                spot_id, x, y = latest_spot_location
-                source_id = GLib.idle_add(self._apply_spot_location, spot_id, x, y, priority=GLib.PRIORITY_HIGH_IDLE-101)
+            latest = latest_spot_location
+            if latest is not None:
+                spot_id, rect = latest
+                source_id = GLib.idle_add(self._apply_spot_location, spot_id, rect, priority=GLib.PRIORITY_HIGH_IDLE-101)
                 if log.is_debug_enabled():
-                    log(f"[IM-SPOT #{spot_id}] focus-in scheduled latest spot: wid={getattr(self, 'wid', None)} source={source_id} raw=({x},{y})")
+                    log(f"[IM-SPOT #{spot_id}] focus-in scheduled latest spot: wid={getattr(self, 'wid', None)} source={source_id} raw={rect}")
             # 还是通通不 reset，这样在微信推荐表情弹窗来回切换不会丢失输入
             # if not self._im_is_transient_utility_window:
             #     self.im_context.reset()
@@ -378,25 +389,14 @@ class IMEnhancedWindow(GtkStubWindow):
         #     self._client.send_text_input(self._window.wid, text)
 
 
-def subscribe_spots(url: str, callback: Callable[[Optional[int], Optional[int], Optional[Exception]], None]) -> Thread:
+def subscribe_spots(url: str, callback: Callable[[Optional[CursorRect], Optional[Exception]], None]) -> Thread:
     """
     非阻塞订阅坐标更新（后台线程实现）
     函数调用后立即返回，不阻塞主线程
     :param url: 完整订阅地址（含 xid）
-    :param callback: 回调函数 (x, y, error)
+    :param callback: 回调函数 (rect, error)
     :return: 后台线程对象（可通过 thread.stop() 尝试停止，或 thread.join() 等待结束）
     """
-    def parse_coordinate(line: str) -> Tuple[Optional[int], Optional[int], Optional[Exception]]:
-        """内部坐标解析函数"""
-        line = line.strip()
-        if not line:
-            return None, None, None
-        try:
-            x, y = map(int, line.split(','))
-            return x, y, None
-        except ValueError as e:
-            return None, None, ValueError(f"坐标格式无效: {line} (错误: {str(e)})")
-
     def _background_task() -> None:
         """后台线程执行的核心逻辑"""
         requests.packages.urllib3.disable_warnings()
@@ -417,29 +417,18 @@ def subscribe_spots(url: str, callback: Callable[[Optional[int], Optional[int], 
                 for line_bytes in response.iter_lines(chunk_size=1024, decode_unicode=False):
                     if not running:  # 检测是否需要停止
                         break
-                    if not line_bytes:
+                    if not line_bytes.strip():
                         continue
-
-                    # 解码和解析
                     try:
-                        line = line_bytes.decode("utf-8")
-                        x, y, err = parse_coordinate(line)
-                    except UnicodeDecodeError as e:
-                        err = UnicodeDecodeError(f"编码解析失败: {str(e)}")
-                        x, y = None, None
-                    except Exception as e:
-                        err = Exception(f"读取行失败: {str(e)}")
-                        x, y = None, None
-
-                    # 调用回调（回调函数会在后台线程执行，若需主线程处理可加队列）
-                    if err is not None:
-                        callback(None, None, err)
-                    elif x is not None and y is not None:
-                        callback(x, y, None)
+                        x, y, width, height = map(int, line_bytes.split(b","))
+                    except ValueError as e:
+                        callback(None, ValueError(f"坐标格式无效: {line_bytes!r} ({e})"))
+                    else:
+                        callback((x, y, width, height), None)
 
             except requests.exceptions.RequestException as e:
                 err = requests.exceptions.RequestException(f"网络连接异常: {str(e)}")
-                callback(None, None, err)
+                callback(None, err)
                 if running:
                     log.warn("后台线程 5 秒后尝试重连...")
                     time.sleep(5)
@@ -447,7 +436,7 @@ def subscribe_spots(url: str, callback: Callable[[Optional[int], Optional[int], 
                 break
             except Exception as e:
                 err = Exception(f"未知错误: {str(e)}")
-                callback(None, None, err)
+                callback(None, err)
                 if running:
                     log.warn("后台线程 5 秒后尝试重连...")
                     time.sleep(5)
